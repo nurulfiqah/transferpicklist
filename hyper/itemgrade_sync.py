@@ -28,7 +28,7 @@ import logging
 import re
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime
 from pathlib import Path
 
@@ -359,14 +359,18 @@ def sync_one(view_id, token, site_id, outlet_id, acmm_id_padded, code=None):
         resp = fetch_csv(view_id, token, site_id, acmm_id_padded)
     except Exception as e:
         return None, str(e)
-    if resp.status_code != 401:
-        save_raw("itemgrade", code or acmm_id_padded, resp.text)
-    if not resp.text:
-        return None, "Empty response"
-    err = check_tableau_error(resp.text)
-    if err:
-        return None, err
-    return parse_csv(resp.text, outlet_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S")), None
+    try:
+        if resp.status_code != 401:
+            save_raw("itemgrade", code or acmm_id_padded, resp.text)
+        if not resp.text:
+            return None, "Empty response"
+        err = check_tableau_error(resp.text)
+        if err:
+            return None, err
+        return parse_csv(resp.text, outlet_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S")), None
+    except Exception as e:
+        # one bad outlet must not kill the whole sync
+        return None, f"{type(e).__name__}: {e}"
 
 
 def sync(sync_all=False, single_outlet=None):
@@ -399,40 +403,57 @@ def sync(sync_all=False, single_outlet=None):
     failed = []  # (outlet_code, outlet_id, acmm_id_padded)
     total = len(outlets)
 
-    def run_batch(items, tok):
-        results = {}
+    # Save each outlet AS SOON AS its download finishes, and never have more than
+    # CONCURRENCY * 2 downloads waiting in memory. The old version downloaded ALL
+    # outlets first (~18.7M rows in Nov 2026) and only then saved them — on
+    # 2 Dec 2026 that ran the server out of memory and nothing was saved.
+    def run_batch(items, tok, on_result):
+        queue = list(items)
+        in_flight = {}
         with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
-            futures = {
-                pool.submit(sync_one, view_id, tok, site_id, oid, acmm, code): code
-                for code, oid, acmm in items
-            }
-            for fut in as_completed(futures):
-                code = futures[fut]
-                results[code] = fut.result()
-        return results
+            while queue or in_flight:
+                while queue and len(in_flight) < CONCURRENCY * 2:
+                    code, oid, acmm = queue.pop(0)
+                    fut = pool.submit(sync_one, view_id, tok, site_id, oid, acmm, code)
+                    in_flight[fut] = (code, oid, acmm)
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    item = in_flight.pop(fut)
+                    on_result(item, *fut.result())
+                    del fut  # free the downloaded rows right away
 
-    items = [outlet_info(r) for r in outlets]
-    results = run_batch(items, token)
+    reauth_needed = []
 
-    reauth_needed = [c for c in items if results[c[0]][1] == "401_REAUTH"]
-    if reauth_needed:
-        log.info(f"Token expired mid-batch — re-authenticating and retrying {len(reauth_needed)} outlet(s)...")
-        token, site_id = tableau_auth()
-        retry_results = run_batch(reauth_needed, token)
-        results.update(retry_results)
-
-    for code, oid, acmm in items:
+    def handle(item, rows, err):
+        nonlocal processed, total_saved
+        code, oid, acmm = item
+        if err == "401_REAUTH":
+            reauth_needed.append(item)
+            return
         processed += 1
-        rows, err = results[code]
         if err:
             update_status(conn, oid, code, 0, err, timestamp)
             log.warning(f"  [{processed}/{total}] {code} ({acmm}) — FAILED: {err}")
-            failed.append((code, oid, acmm))
+            failed.append(item)
         else:
             saved = save_outlet_rows(conn, oid, rows)
             total_saved += saved
             update_status(conn, oid, code, 1, None, timestamp)
             log.info(f"  [{processed}/{total}] {code} ({acmm}) — {saved} records.")
+
+    items = [outlet_info(r) for r in outlets]
+    run_batch(items, token, handle)
+
+    if reauth_needed:
+        retry_items = list(reauth_needed)
+        reauth_needed.clear()
+        log.info(f"Token expired mid-batch — re-authenticating and retrying {len(retry_items)} outlet(s)...")
+        token, site_id = tableau_auth()
+        run_batch(retry_items, token, handle)
+        for code, oid, acmm in reauth_needed:  # still 401 after re-auth
+            processed += 1
+            update_status(conn, oid, code, 0, "401 after re-auth", timestamp)
+            failed.append((code, oid, acmm))
 
     if failed:
         log.info(f"Retrying {len(failed)} failed outlet(s)...")
@@ -471,4 +492,10 @@ if __name__ == "__main__":
     parser.add_argument("--outlet", help="Sync a single outlet code only")
     parser.add_argument("--sync-all", action="store_true", help="Force re-sync of every outlet")
     args = parser.parse_args()
-    sync(sync_all=args.sync_all, single_outlet=args.outlet)
+    try:
+        sync(sync_all=args.sync_all, single_outlet=args.outlet)
+    except BaseException:
+        # write the real error into the log file too (before, it only went to the
+        # console window, so the log just stopped with no reason)
+        log.exception("Item Grade Sync CRASHED")
+        raise
