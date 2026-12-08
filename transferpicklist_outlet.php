@@ -14,7 +14,7 @@ if (!isset($conn) || !($conn instanceof mysqli)) {
 // My Outlet Tasks: Super Admin (all outlets) + Area / Branch Managers (only the outlets in their staff.outlet).
 // Pharmacist In Charge (PhIC), Pharmacist Manager, Operation Efficiency Manager (OEM), Associate Area Manager, Supervisors, Pharmacists On Duty and Pharmacy Assistants are outlet-manager level.
 $_tpl_outlet_access = ((int)$transferpicklist_autho === 1) || (isset($status_semasa) && in_array($status_semasa, array(
-    'Area Manager', 'Associate Area Manager', 'Branch Manager', 'Assistant Branch Manager', 'Pharmacist In Charge (PhIC)', 'Pharmacist Manager', 'Operation Efficiency Manager',
+    'Area Manager', 'Associate Area Manager', 'Branch Manager', 'Assistant Branch Manager', 'Pharmacist In Charge (PhIC)', 'Pharmacist Manager', 'Associate Pharmacy Manager', 'Operation Efficiency Manager',
     'Supervisor', 'Senior Supervisor', 'Junior Supervisor', 'Supervisor (PSH)',
     'Pharmacist On Duty (PhOD)', 'Pharmacist On Duty (PHOD)', 'Pharmacist On Duty (Resident)', 'Pharmacist On Duty (Resident) PSH',
     'Pharmacy Assistant Grade I', 'Pharmacy Assistant Grade II',
