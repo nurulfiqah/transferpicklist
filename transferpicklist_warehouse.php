@@ -107,6 +107,20 @@ function summarizeCodes($codesCsv, $limit = 3000) {
     return implode(', ', array_slice($codes, 0, $limit)) . ' +' . ($count - $limit) . ' more';
 }
 
+// Runs a write query, retrying up to 3 times on a deadlock (1213) or lock wait timeout (1205).
+// Same idea as tplQueryRetry() in transferpicklist_outlet.php: these happen when several people
+// tick Confirm Return (or an outlet confirms) at the same moment, and simply succeed on a retry.
+function tplWhQueryRetry($conn, $sql) {
+    for ($try = 1; $try <= 3; $try++) {
+        $res = $conn->query($sql);
+        if ($res !== false) { return $res; }
+        $errno = (int)$conn->errno;
+        if ($errno !== 1213 && $errno !== 1205) { return false; }
+        if ($try < 3) { usleep(200000 * $try); } // 0.2s, 0.4s
+    }
+    return false;
+}
+
 // AJAX: toggle "agree to return to warehouse" lock for one item_code's row group.
 // Only return_confirmed=1 rows are shown to the outlet once the picklist is published —
 // see the (i.priority_type != 'warehouse' OR i.return_confirmed = 1) guard in
@@ -135,7 +149,7 @@ if (isset($_POST['ajax']) && $_POST['ajax'] === 'toggle_confirm') {
         // still carry ids of rows deleted moments ago. Without this guard, ticking
         // would mark those deleted rows return_confirmed=1 and they'd resurface
         // anywhere that filters on return_confirmed but forgets recycle.
-        $ok = $conn->query("UPDATE transferpicklist_item SET return_confirmed = $state WHERE id IN ($idList) AND recycle = 0");
+        $ok = tplWhQueryRetry($conn, "UPDATE transferpicklist_item SET return_confirmed = $state WHERE id IN ($idList) AND recycle = 0");
         if (!$ok) {
             echo json_encode(array('ok' => false, 'msg' => 'Update failed: ' . $conn->error));
             exit;
@@ -720,7 +734,7 @@ if (isset($_POST['ajax']) && $_POST['ajax'] === 'confirm_filtered') {
     $state = (isset($_POST['state']) && (int)$_POST['state'] === 1) ? 1 : 0;
     $cRes  = $conn->query("SELECT COUNT(DISTINCT i.item_code) AS items FROM transferpicklist_item i $_plJoin WHERE $whereStr");
     $items = $cRes ? (int)$cRes->fetch_assoc()['items'] : 0;
-    $ok    = $conn->query("UPDATE transferpicklist_item i $_plJoin SET i.return_confirmed = $state WHERE $whereStr");
+    $ok    = tplWhQueryRetry($conn, "UPDATE transferpicklist_item i $_plJoin SET i.return_confirmed = $state WHERE $whereStr");
     if (!$ok) { echo json_encode(array('ok' => false, 'msg' => 'Update failed: ' . $conn->error)); exit; }
     $rowsChanged = $conn->affected_rows;
     $filterDesc  = array();
