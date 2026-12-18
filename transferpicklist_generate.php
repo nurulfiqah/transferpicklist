@@ -77,6 +77,9 @@ if ($_tplAutoGen) {
         exit(0);
     }
     $_autoLog('AUTO GENERATE STARTED — all 6 syncs complete for ' . date('F Y') . '. Details: logs/generate_picklist.log');
+    // Marker for hyper/after_auto_generate.bat: a pick list was really generated this run, so the
+    // MinMax Delist + Discontinue sync runs right after it (the .bat deletes the marker).
+    @file_put_contents(__DIR__ . '/logs/auto_generated.flag', date('Y-m-d H:i:s'));
     register_shutdown_function(function() use ($_autoLog) {
         $_autoLog('AUTO GENERATE FINISHED — see logs/generate_picklist.log for the result.');
     });

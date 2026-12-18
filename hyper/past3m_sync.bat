@@ -16,6 +16,7 @@ set PHP2="C:\laragon\bin\php\php-8.2.12-nts-Win32-vs16-x64\php.exe"
 if exist %PHP1% (set PHPEXE=%PHP1%) else (set PHPEXE=%PHP2%)
 if exist %PHPEXE% (
     %PHPEXE% "%~dp0..\transferpicklist_generate.php" --auto
+    call "%~dp0after_auto_generate.bat"
 ) else (
     echo [SKIP] PHP not found - auto generate not run.
 )

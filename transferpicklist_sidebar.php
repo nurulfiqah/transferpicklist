@@ -10,6 +10,14 @@ $_tpl_is_admin2    = $_tpl_level === 2; // Admin 2: Warehouse Returns, Procureme
 $_tpl_has_access   = $_tpl_is_admin || (isset($status_semasa) && in_array($status_semasa, array(
     'Area Manager', 'Associate Area Manager', 'Branch Manager', 'Assistant Branch Manager', 'Pharmacist In Charge (PhIC)', 'Pharmacist Manager', 'Associate Pharmacy Manager', 'Operation Efficiency Manager', 'Supervisor', 'Senior Supervisor', 'Junior Supervisor', 'Supervisor (PSH)', 'Pharmacist On Duty (PhOD)', 'Pharmacist On Duty (PHOD)', 'Pharmacist On Duty (Resident)', 'Pharmacist On Duty (Resident) PSH', 'Pharmacy Assistant Grade I', 'Pharmacy Assistant Grade II',
 ), true));
+// MinMax Calculation link (transferpicklist_minmax.php, a copy of ../minmax/minmax_recommendation_list.php): lets in MinMax admins
+// (staff.minmax >= 1) and Procurement (department 18) — show the link to exactly those people.
+// Transfer Pick List Super Admin counts as MinMax admin too (../minmax/minmax_access.php).
+$_tpl_minmax_access = $_tpl_is_super_admin || ($_tpl_dept === 18);
+if (!$_tpl_minmax_access && isset($conn) && $conn instanceof mysqli && isset($_SESSION['myusername'])) {
+    $_tpl_mm_res = $conn->query("SELECT minmax FROM staff WHERE username = '" . $conn->real_escape_string($_SESSION['myusername']) . "' AND recycle != 1 LIMIT 1");
+    if ($_tpl_mm_res && $_tpl_mm_row = $_tpl_mm_res->fetch_assoc()) { $_tpl_minmax_access = (int)$_tpl_mm_row['minmax'] >= 1; }
+}
 ?>
 <style>
     .dropdown {
@@ -201,8 +209,15 @@ $_tpl_has_access   = $_tpl_is_admin || (isset($status_semasa) && in_array($statu
         </div>
         <?php endif; ?>
 
+        <?php if ($_tpl_minmax_access): ?>
+        <a href="transferpicklist_minmax.php"
+           class="alpro-btn <?php echo ($current_page === 'transferpicklist_minmax.php') ? 'alpro-btn-blue' : 'alpro-btn-grey'; ?>">
+            MinMax Calculation
+        </a>
+        <?php endif; ?>
+
         <?php if ($_tpl_is_super_admin): ?>
-        <a href="transferpicklist_admin.php"
+        <a href="transferpicklist_admin.php" style="margin-left:auto;"
            class="alpro-btn <?php echo ($current_page === 'transferpicklist_admin.php') ? 'alpro-btn-blue' : 'alpro-btn-grey'; ?>">
             Admin Settings
         </a>

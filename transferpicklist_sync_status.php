@@ -150,6 +150,26 @@ if ($sumQ) {
     }
 }
 
+// ── MinMax Delist / Discontinue (whole-list syncs, not per outlet) ───────────
+// Run right after auto-generate has generated a pick list (hyper/after_auto_generate.bat) via
+// hyper/delist_discontinue_sync.py (Python), or from MinMax. Both write each run to
+// minmax_sync_status; a lock file in minmax/logs exists while one is running.
+$mmSync = array(
+    'delist'      => array('label' => 'Delist (MinMax)',      'row' => null, 'running' => false),
+    'discontinue' => array('label' => 'Discontinue (MinMax)', 'row' => null, 'running' => false),
+);
+$_mmChk = mysqli_query($conn, "SHOW TABLES LIKE 'minmax_sync_status'");
+if ($_mmChk && mysqli_num_rows($_mmChk) > 0) {
+    $_mmRes = mysqli_query($conn, "SELECT sync_name, total_rows, status, last_sync, error_msg FROM minmax_sync_status WHERE sync_name IN ('delist', 'discontinue')");
+    while ($_mmRes && $_mr = mysqli_fetch_assoc($_mmRes)) { $mmSync[$_mr['sync_name']]['row'] = $_mr; }
+}
+foreach ($mmSync as $_k => $_v) {
+    $_lock = __DIR__ . '/../minmax/logs/minmax_' . $_k . '_sync.lock';
+    // same 30-minute stale rule as the MinMax syncs themselves
+    $mmSync[$_k]['running'] = is_file($_lock) && (time() - filemtime($_lock)) < 1800;
+}
+$mmRunning = $mmSync['delist']['running'] || $mmSync['discontinue']['running'];
+
 // Collect per-outlet rows
 if ($res) {
     while ($r = $res->fetch_assoc()) { $rows[] = $r; }
@@ -198,13 +218,18 @@ function syncInfoPythonScheduled($isSuper, $scriptName, $syncPage, $pendingCount
 <link rel="stylesheet" href="../common/css/alpro-core.css">
 <link rel="stylesheet" href="../common/css/alpro-components.css">
 <link rel="stylesheet" href="../common/css/alpro-utils.css">
-<?php if ($igLocked || $nmLocked || $nmeLocked || $smLocked || $smeLocked || $p3mLocked): ?>
+<?php if ($igLocked || $nmLocked || $nmeLocked || $smLocked || $smeLocked || $p3mLocked || $mmRunning): ?>
 <!-- FIX: Auto-refresh every 30s while any sync is running -->
 <meta http-equiv="refresh" content="30">
 <?php endif; ?>
 <style>
-.sync-cards { display:grid; grid-template-columns:repeat(6, 1fr); gap:10px; margin-bottom:18px; }
-.sync-card  { min-width:0; background:#fff; border:1px solid #ddd; border-radius:6px; padding:10px 12px; }
+/* 8 cards (6 Tableau syncs + Delist / Discontinue) on one line */
+.sync-cards { display:grid; grid-template-columns:repeat(8, 1fr); gap:8px; margin-bottom:18px; }
+.sync-card  { min-width:0; background:#fff; border:1px solid #ddd; border-radius:6px; padding:10px 8px; }
+.sync-card .sync-actions .alpro-btn { padding:3px 7px !important; font-size:11px !important; }
+@media (max-width: 1400px) {
+    .sync-cards { grid-template-columns:repeat(4, 1fr); }
+}
 .sync-card h3 { margin:0 0 8px 0; font-size:11px; color:#555; font-weight:600; text-transform:uppercase; letter-spacing:.3px; }
 .sync-card .big { font-size:22px; font-weight:bold; color:#1976d2; }
 .sync-card .meta { font-size:10px; color:#888; margin-top:6px; }
@@ -337,6 +362,38 @@ function syncInfoPythonScheduled($isSuper, $scriptName, $syncPage, $pendingCount
             <div class="meta">Last sync: <?php echo $p3mSum['last_sync'] ? htmlspecialchars($p3mSum['last_sync']) : '—'; ?></div>
             <?php echo syncInfoPythonScheduled($_sync_is_super, 'past3m_sync.py', 'transferpicklist_past3months_sync.php', (int)$p3mSum['pending'], (int)$p3mSum['total']); ?>
         </div>
+
+        <?php // MinMax Delist / Discontinue — one whole list per sync (no per-outlet progress) ?>
+        <?php foreach ($mmSync as $_k => $_m): $_r = $_m['row']; ?>
+        <div class="sync-card">
+            <h3><?php echo htmlspecialchars($_m['label']); ?></h3>
+            <div class="big"><?php echo $_r ? number_format((int)$_r['total_rows']) : '—'; ?></div>
+            <div class="counts">
+                <?php if ($_m['running']): ?>
+                <span style="color:#1976d2;">&#8635; Running&hellip;</span>
+                <?php elseif (!$_r): ?>
+                <span class="s-na">Never synced</span>
+                <?php elseif ((int)$_r['status'] === 1): ?>
+                <span class="s-ok">&#10003; items synced</span>
+                <?php else: ?>
+                <span class="s-err">&#10007; Last sync failed</span>
+                <?php endif; ?>
+            </div>
+            <?php echo progressBar($_r && (int)$_r['status'] === 1 ? 1 : 0, 1); ?>
+            <div class="meta">Last sync: <?php echo $_r && $_r['last_sync'] ? htmlspecialchars($_r['last_sync']) : '—'; ?></div>
+            <?php if ($_r && (int)$_r['status'] !== 1 && (string)$_r['error_msg'] !== ''): ?>
+            <div class="meta s-err" style="word-break:break-word;"><?php echo htmlspecialchars($_r['error_msg']); ?></div>
+            <?php endif; ?>
+            <div class="meta">Scheduled: automatically right after auto-generate pick list</div>
+            <?php if ($_sync_is_super && !$_m['running']): ?>
+            <?php // Runs hyper/delist_discontinue_sync.py and shows its output live, like the other sync buttons ?>
+            <div class="sync-actions" style="margin-top:6px;">
+                <a href="transferpicklist_minmax_sync.php?only=<?php echo $_k; ?>" class="alpro-btn alpro-btn-orange" style="font-size:11px;padding:3px 8px;"
+                   onclick="return confirm('Sync <?php echo htmlspecialchars($_m['label'], ENT_QUOTES); ?> from Tableau now?\n\nIt replaces the current list. Takes about a minute.');">Sync Now</a>
+            </div>
+            <?php endif; ?>
+        </div>
+        <?php endforeach; ?>
 
     </div>
 
