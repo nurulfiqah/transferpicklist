@@ -4,7 +4,7 @@
 // ACTIVE campaign (outlet keeps that item's stock — it is never picked to SEND it; it can still
 // receive it). Adds / edits / deletes here are written the same way minmax_campaign_list.php
 // writes them (same overlap check, same minmax_campaign_log entry), so both modules stay in step.
-// Super Admin (staff.transferpicklist = 1) and Admin 2 (= 2) — add / edit / delete.
+// Super Admin (staff.transferpicklist = 1), Admin 2 (= 2) and Procurement (department 18) — add / edit / delete.
 // ── Timing debug: add ?debug=1 to the URL (admins only) to see how long each step takes ──
 $_tplT0 = microtime(true); $_tplTimes = array(); $_tplLast = $_tplT0;
 function tplT($label) { global $_tplTimes, $_tplLast; $now = microtime(true); $_tplTimes[] = array($label, $now - $_tplLast); $_tplLast = $now; }
@@ -15,7 +15,7 @@ include('../common/index_adv.php');
 require_once(__DIR__ . '/transferpicklist_pager.php');
 if (!isset($conn) || !($conn instanceof mysqli)) { die("Database connection not available."); }
 mysqli_report(MYSQLI_REPORT_OFF);
-if ((int)$transferpicklist_autho !== 1 && (int)$transferpicklist_autho !== 2) { redirect('/odb/permission.php'); }
+if ((int)$transferpicklist_autho !== 1 && (int)$transferpicklist_autho !== 2 && (int)$department !== 18) { redirect('/odb/permission.php'); }
 
 $_chk = $conn->query("SHOW TABLES LIKE 'minmax_campaign'");
 if (!$_chk || $_chk->num_rows === 0) { die('The MinMax campaign table (minmax_campaign) was not found in this database.'); }
@@ -330,6 +330,9 @@ tplT('Outlet dropdowns');
 .tpl-cp-src{font-size:10px;color:#888;}
 .tpl-cp-inline input[type=date],.tpl-cp-inline select{height:24px;font-size:12px;}
 .myTable td,.myTable th{text-align:left;}
+.tpl-cp-wrap{overflow-x:auto;}
+.tpl-cp-table td,.tpl-cp-table th{white-space:nowrap;vertical-align:middle;}
+.tpl-cp-table .tpl-cp-src{display:inline;margin-left:6px;}
 </style>
 </head>
 <body>
@@ -421,7 +424,8 @@ tplT('Outlet dropdowns');
         <input type="hidden" name="action" value="bulk_delete">
     </form>
 
-    <table class="myTable alpro-table" width="100%" cellpadding="4" cellspacing="1" bgcolor="#EFEFEF">
+    <div class="tpl-cp-wrap">
+    <table class="myTable alpro-table tpl-cp-table" width="100%" cellpadding="4" cellspacing="1" bgcolor="#EFEFEF">
         <tr>
             <th width="24"><input type="checkbox" onclick="document.querySelectorAll('.tpl-cp-chk').forEach(function(c){c.checked=this.checked;}, this);"></th>
             <th width="36">No.</th><th>Outlet</th><th>Item Code</th><th>Description</th><th>Start</th><th>End</th><th>Remark</th><th>Status</th><th>Created By</th><th width="70">Action</th>
@@ -466,7 +470,7 @@ tplT('Outlet dropdowns');
             <?php endif; ?>
             <td><span class="tpl-cp-pill <?php echo $_cls; ?>"><?php echo $_st; ?></span></td>
             <td><?php echo $_by === 'Not recorded' ? '<span class="alpro-muted">Not recorded</span>' : htmlspecialchars((string)$_by); ?>
-                <div class="tpl-cp-src"><?php echo htmlspecialchars(date('d M Y', strtotime($r['created_at']))); ?><?php echo $_src !== '' ? ' &middot; via ' . htmlspecialchars($_src) : ''; ?></div></td>
+                <span class="tpl-cp-src"><?php echo htmlspecialchars(date('d M Y', strtotime($r['created_at']))); ?><?php echo $_src !== '' ? ' &middot; via ' . htmlspecialchars($_src) : ''; ?></span></td>
             <td style="text-align:center;white-space:nowrap;">
                 <a class="tpl-cp-icon tpl-cp-edit" title="Edit dates / remark" href="<?php echo htmlspecialchars($selfUrl . ($keepQs !== '' ? '&' : '?') . 'edit=' . (int)$r['id']); ?>"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></a>
                 <form method="post" action="<?php echo htmlspecialchars($selfUrl); ?>" style="display:inline;" onsubmit="return confirm('Delete this campaign?\n\nIt is removed from MinMax too.');">
@@ -479,6 +483,7 @@ tplT('Outlet dropdowns');
         </tr>
         <?php endforeach; ?>
     </table>
+    </div>
     <?php if (!empty($rows)): ?>
     <div style="margin-top:6px;text-align:left;"><button type="submit" form="tplCpBulk" class="alpro-btn alpro-btn-grey" style="height:26px;padding:0 12px;font-size:12px;color:#c62828;">Delete selected</button></div>
     <?php endif; ?>

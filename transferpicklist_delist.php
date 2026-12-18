@@ -4,7 +4,7 @@
 // minmax_discontinue_sync.php). Generate Pick List lets these items move outlet → outlet but NEVER
 // returns them to the warehouse (leftover stays at the outlet as "maintain"); MinMax sets them to
 // 0/0. Read-only here: the next MinMax sync replaces the list, so edits would be lost.
-// Super Admin (staff.transferpicklist = 1) only.
+// Super Admin (staff.transferpicklist = 1) and Procurement (department 18).
 require_once('../lock_adv.php');
 $connect = 1;
 date_default_timezone_set('Asia/Kuala_Lumpur');
@@ -12,7 +12,7 @@ include('../common/index_adv.php');
 require_once(__DIR__ . '/transferpicklist_pager.php');
 if (!isset($conn) || !($conn instanceof mysqli)) { die("Database connection not available."); }
 mysqli_report(MYSQLI_REPORT_OFF);
-if ((int)$transferpicklist_autho !== 1) { redirect('/odb/permission.php'); }
+if ((int)$transferpicklist_autho !== 1 && (int)$department !== 18) { redirect('/odb/permission.php'); }
 // Read-only page: release the PHP session lock so it never makes the user's other pages wait.
 if (session_status() === PHP_SESSION_ACTIVE) { session_write_close(); }
 

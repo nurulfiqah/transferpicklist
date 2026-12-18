@@ -180,7 +180,7 @@ $_tpl_has_access   = $_tpl_is_admin || (isset($status_semasa) && in_array($statu
         </a>
         <?php endif; ?>
 
-        <?php if ($_tpl_is_super_admin || $_tpl_is_admin2): ?>
+        <?php if ($_tpl_is_super_admin || $_tpl_is_admin2 || $_tpl_is_proc): ?>
         <div class="dropdown">
             <?php $_excl_pages = array('transferpicklist_outlet_exclusion.php','transferpicklist_excluded.php','transferpicklist_excluded_items.php','transferpicklist_campaign.php','transferpicklist_delist.php'); ?>
             <button class="alpro-btn <?php echo in_array($current_page, $_excl_pages) ? 'alpro-btn-blue' : 'alpro-btn-grey'; ?>"
@@ -192,6 +192,8 @@ $_tpl_has_access   = $_tpl_is_admin || (isset($status_semasa) && in_array($statu
                 <a href="transferpicklist_outlet_exclusion.php">Outlet Exclusion</a>
                 <a href="transferpicklist_excluded_items.php">Excluded Items (Global)</a>
                 <a href="transferpicklist_excluded.php">Excluded Items (Per Outlet)</a>
+                <?php endif; ?>
+                <?php if ($_tpl_is_proc): // Super Admin or Procurement (dept 18) ?>
                 <a href="transferpicklist_delist.php">Delist / Discontinue (MinMax)</a>
                 <?php endif; ?>
                 <a href="transferpicklist_campaign.php">Campaign (MinMax)</a>
