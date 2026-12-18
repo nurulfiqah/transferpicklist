@@ -5,6 +5,7 @@
 // receive it). Adds / edits / deletes here are written the same way minmax_campaign_list.php
 // writes them (same overlap check, same minmax_campaign_log entry), so both modules stay in step.
 // Super Admin (staff.transferpicklist = 1), Admin 2 (= 2) and Procurement (department 18) — add / edit / delete.
+// Adding is by Excel / CSV upload only (template: ?template=1) — no one-by-one form.
 // ── Timing debug: add ?debug=1 to the URL (admins only) to see how long each step takes ──
 $_tplT0 = microtime(true); $_tplTimes = array(); $_tplLast = $_tplT0;
 function tplT($label) { global $_tplTimes, $_tplLast; $now = microtime(true); $_tplTimes[] = array($label, $now - $_tplLast); $_tplLast = $now; }
@@ -65,38 +66,245 @@ if ($action !== '' && !hash_equals($_token, isset($_POST['token']) ? (string)$_P
     $msg = 'Your session expired. Please try again.'; $msg_type = 'error'; $action = '';
 }
 
-if ($action === 'add') {
-    $outletCode = strtoupper(trim(isset($_POST['outlet_code']) ? $_POST['outlet_code'] : ''));
-    $itemCode   = trim(isset($_POST['item_code']) ? $_POST['item_code'] : '');
-    if (strtoupper($itemCode) === 'ALL') { $itemCode = 'ALL'; }
-    $startDate  = trim(isset($_POST['start_date']) ? $_POST['start_date'] : '');
-    $endDate    = !empty($_POST['no_expiry']) ? '9999-12-31' : trim(isset($_POST['end_date']) ? $_POST['end_date'] : '');
-    $remark     = isset($_POST['remark']) ? (int)$_POST['remark'] : 0;
-    $outletId   = 0;
-    if ($outletCode !== '' && $outletCode !== 'ALL') {
-        $oRes = $conn->query("SELECT id FROM outlet WHERE code = '" . $conn->real_escape_string($outletCode) . "' AND recycle = 0 LIMIT 1");
-        $oRow = $oRes ? $oRes->fetch_assoc() : null;
-        $outletId = $oRow ? (int)$oRow['id'] : -1;
-    }
-    if ($outletCode === '' || $itemCode === '' || $startDate === '' || $endDate === '') { $formError = 'All fields are required.'; }
-    elseif (!tplCampDate($startDate) || !tplCampDate($endDate))     { $formError = 'Dates must be in YYYY-MM-DD format.'; }
-    elseif ($endDate < $startDate)                                    { $formError = 'End Date cannot be before Start Date.'; }
-    elseif (!isset($remarkLabels[$remark]))                           { $formError = 'Please select a valid Remark.'; }
-    elseif ($outletId === -1)                                         { $formError = "Unknown or inactive Outlet Code '" . htmlspecialchars($outletCode) . "'. Use ALL for all outlets."; }
-    elseif ($outletCode === 'ALL' && $itemCode === 'ALL')             { $formError = 'ALL outlets + ALL items would stop every transfer. Please choose an outlet or an item.'; }
-    elseif (tplCampOverlap($conn, $outletCode, $itemCode, $startDate, $endDate)) {
-        $formError = "A campaign already exists for Outlet '" . htmlspecialchars($outletCode) . "' + Item '" . htmlspecialchars($itemCode) . "' with overlapping dates.";
-    } else {
-        $ok = $conn->query("INSERT INTO minmax_campaign (outlet_code, outlet_id, item_code, start_date, end_date, remark, created_by, created_at) VALUES ('"
-            . $conn->real_escape_string($outletCode) . "', $outletId, '" . $conn->real_escape_string($itemCode) . "', '"
-            . $conn->real_escape_string($startDate) . "', '" . $conn->real_escape_string($endDate) . "', $remark, '"
-            . $conn->real_escape_string($currentUser) . "', '$now')");
-        if ($ok) {
-            tplCampLog($conn, $conn->insert_id, 'add', array('outlet_code' => $outletCode, 'item_code' => $itemCode,
-                'start_date' => $startDate, 'end_date' => $endDate, 'remark' => $remark, 'source' => 'transferpicklist'), $currentUser, $now);
-            header('Location: ' . $selfUrl . ($keepQs !== '' ? '&' : '?') . 'done=added'); exit;
+// ============================================================
+// ADD — only by Excel / CSV upload (the manual one-by-one form was removed on purpose).
+// Each row is checked with the same rules the old form used; good rows are saved, bad rows
+// are listed back with the reason so the user can fix the file and upload again.
+// ============================================================
+
+// Reads the first sheet of an .xlsx into rows of strings. Uses each cell's column letter
+// (A, B, C...) so a blank cell does not shift the next values into the wrong column.
+function tplCampReadXlsx($filePath) {
+    if (!class_exists('ZipArchive')) { return null; }
+    $zip = new ZipArchive();
+    if ($zip->open($filePath) !== true) { return null; }
+    $shared = array();
+    $ssXml  = $zip->getFromName('xl/sharedStrings.xml');
+    if ($ssXml && ($ss = simplexml_load_string($ssXml))) {
+        foreach ($ss->si as $si) {
+            $t = '';
+            if (isset($si->t)) { $t = (string)$si->t; }
+            elseif (isset($si->r)) { foreach ($si->r as $r) { $t .= (string)$r->t; } }
+            $shared[] = $t;
         }
-        $formError = 'Save failed: ' . htmlspecialchars($conn->error);
+    }
+    $shXml = $zip->getFromName('xl/worksheets/sheet1.xml');
+    $zip->close();
+    if (!$shXml || !($sh = simplexml_load_string($shXml)) || !isset($sh->sheetData)) { return null; }
+    $rows = array();
+    foreach ($sh->sheetData->row as $row) {
+        $data = array();
+        foreach ($row->c as $c) {
+            $col = 0;
+            if (preg_match('/^([A-Z]+)/', (string)$c['r'], $m)) {
+                foreach (str_split($m[1]) as $ch) { $col = $col * 26 + (ord($ch) - 64); }
+                $col--;
+            } else {
+                $col = count($data);
+            }
+            $type = (string)$c['t'];
+            if ($type === 's')             { $v = isset($shared[(int)$c->v]) ? $shared[(int)$c->v] : ''; }
+            elseif ($type === 'inlineStr') { $v = (string)$c->is->t; }
+            else                           { $v = (string)$c->v; }
+            $data[$col] = trim($v);
+        }
+        if (!empty($data)) {
+            $full = array_fill(0, max(array_keys($data)) + 1, '');
+            foreach ($data as $k => $v) { $full[$k] = $v; }
+            $rows[] = $full;
+        }
+    }
+    return $rows;
+}
+
+// Turns what people type into Excel into YYYY-MM-DD: 2026-12-18, 18/12/2026, 18-12-2026,
+// 18.12.2026, or an Excel date number (what .xlsx stores when the cell is formatted as a date).
+// Returns '' if it cannot be read.
+function tplCampParseDate($s) {
+    $s = trim((string)$s);
+    if ($s === '') { return ''; }
+    if (preg_match('/^\d+(\.\d+)?$/', $s) && (float)$s > 20000 && (float)$s < 80000) {
+        return gmdate('Y-m-d', (int)round(((float)$s - 25569) * 86400));
+    }
+    if (preg_match('/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/', $s, $m))   { $y = (int)$m[1]; $mo = (int)$m[2]; $d = (int)$m[3]; }
+    elseif (preg_match('/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})/', $s, $m)) { $d = (int)$m[1]; $mo = (int)$m[2]; $y = (int)$m[3]; }
+    else { return ''; }
+    return checkdate($mo, $d, $y) ? sprintf('%04d-%02d-%02d', $y, $mo, $d) : '';
+}
+
+// Remark column accepts "1", "1 - Display Commitment" or "Display Commitment"
+function tplCampParseRemark($s, $remarkLabels) {
+    $s = trim((string)$s);
+    if (preg_match('/^(\d+)/', $s, $m)) { return isset($remarkLabels[(int)$m[1]]) ? (int)$m[1] : 0; }
+    foreach ($remarkLabels as $k => $l) { if (strcasecmp($s, $l) === 0) { return $k; } }
+    return 0;
+}
+
+// Template download — a real .xlsx (sheet 1 = the rows to fill, sheet 2 = how to fill them).
+//  - Outlet / Item Code columns are Text, so Excel keeps codes exactly as typed.
+//  - Start / End Date columns are real dates shown in the computer's own short-date format
+//    (Excel's built-in format 14 follows Windows' regional setting), and Excel only accepts
+//    a real date inside the allowed years — so a wrong format or a typo year is refused at typing.
+//  - Remark is a dropdown: "1 - Display Commitment", "2 - Promotion", ...
+if (isset($_GET['template'])) {
+    if (!class_exists('ZipArchive')) { die('The PHP zip extension is not enabled on this server, so the template cannot be built.'); }
+    while (ob_get_level() > 0) { ob_end_clean(); }
+    $xe     = function ($v) { return htmlspecialchars((string)$v, ENT_XML1 | ENT_QUOTES, 'UTF-8'); };
+    $serial = function ($ymd) { return (int)round(strtotime($ymd . ' 00:00:00 UTC') / 86400) + 25569; }; // Excel date number
+    // Cell values: string = text cell, array('d' => 'YYYY-MM-DD') = date cell, null = empty
+    $sheetRows = function ($rows) use ($xe, $serial) {
+        $x = '';
+        foreach ($rows as $ri => $row) {
+            $x .= '<row r="' . ($ri + 1) . '">';
+            foreach ($row as $ci => $v) {
+                $ref = chr(65 + $ci) . ($ri + 1);
+                if ($v === null) { continue; }
+                if (is_array($v)) { $x .= '<c r="' . $ref . '" s="3"><v>' . $serial($v['d']) . '</v></c>'; continue; }
+                $x .= '<c r="' . $ref . '" t="inlineStr"' . ($ri === 0 ? ' s="1"' : '') . '><is><t xml:space="preserve">' . $xe($v) . '</t></is></c>';
+            }
+            $x .= '</row>';
+        }
+        return $x;
+    };
+    // $cols = array(array(width, style), ...)
+    $sheet = function ($rowsXml, $cols, $extra = '') {
+        $c = '';
+        foreach ($cols as $i => $w) { $c .= '<col min="' . ($i + 1) . '" max="' . ($i + 1) . '" width="' . $w[0] . '" customWidth="1" style="' . $w[1] . '"/>'; }
+        return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            . '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            . '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+            . '<cols>' . $c . '</cols><sheetData>' . $rowsXml . '</sheetData>' . $extra . '</worksheet>';
+    };
+
+    $remarkOptions = array();
+    foreach ($remarkLabels as $k => $l) { $remarkOptions[] = $k . ' - ' . $l; }
+    $yFrom = (int)date('Y') - 1; $yTo = (int)date('Y') + 5; // same year window the upload checks
+    $lastRow = 5001;
+    $validations = '<dataValidations count="2">'
+        . '<dataValidation type="date" operator="between" allowBlank="1" showInputMessage="1" showErrorMessage="1"'
+        . ' errorTitle="Invalid date" error="' . $xe("Please enter a real date between 1/1/$yFrom and 31/12/$yTo (use your computer's date format, e.g. 18/12/2026).") . '"'
+        . ' promptTitle="Date" prompt="' . $xe("Type a date, e.g. 18/12/2026. End Date: leave empty for no expiry.") . '" sqref="C2:D' . $lastRow . '">'
+        . '<formula1>' . $serial("$yFrom-01-01") . '</formula1><formula2>' . $serial("$yTo-12-31") . '</formula2></dataValidation>'
+        . '<dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1"'
+        . ' errorTitle="Invalid remark" error="Please choose a Remark from the list." promptTitle="Remark" prompt="Choose from the list." sqref="E2:E' . $lastRow . '">'
+        . '<formula1>' . $xe('"' . implode(',', $remarkOptions) . '"') . '</formula1></dataValidation>'
+        . '</dataValidations>';
+
+    // No example rows (people forget to delete them) — the examples live in the header text instead.
+    // The upload skips row 1 because its first cell starts with "Outlet".
+    $main = array(
+        array('Outlet Code (e.g. QKC3M1 or ALL)', 'Item Code (e.g. 100005719)', 'Start Date (e.g. 18/12/2026)', 'End Date (empty = no expiry)', 'Remark (choose from list)'),
+    );
+    $guide = array(
+        array('Column', 'How to fill'),
+        array('Outlet Code', 'Outlet code, e.g. QKC3M1. Type ALL for every outlet.'),
+        array('Item Code', 'One item code per row, e.g. 100005719. ALL is not allowed for Item Code.'),
+        array('Start Date', "A date in your computer's format, e.g. 18/12/2026. Year must be $yFrom to $yTo."),
+        array('End Date', 'Same as Start Date. Leave EMPTY for no expiry.'),
+        array('Remark', 'Choose from the dropdown list.'),
+        array('', ''),
+        array('Remark', 'Meaning'),
+    );
+    foreach ($remarkOptions as $o) { $guide[] = array('', $o); }
+    $guide[] = array('', '');
+    $guide[] = array('Note', 'Fill from row 2 of the Campaign sheet. Do not delete the header row.');
+    $guide[] = array('', 'Rows that clash with an existing campaign (same outlet + item, overlapping dates) are skipped.');
+    $guide[] = array('', 'When copy-pasting, use Paste Values (Ctrl+Alt+V > Values) so the date format and dropdown are kept.');
+
+    $tmp = tempnam(sys_get_temp_dir(), 'tplcamp');
+    $zip = new ZipArchive();
+    $zip->open($tmp, ZipArchive::OVERWRITE);
+    $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>');
+    $zip->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
+    $zip->addFromString('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Campaign" sheetId="1" r:id="rId1"/><sheet name="Guide" sheetId="2" r:id="rId2"/></sheets></workbook>');
+    $zip->addFromString('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>');
+    // style 1 = bold header with grey fill, 2 = Text (@), 3 = date in the computer's short-date format (built-in 14)
+    $zip->addFromString('xl/styles.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFEFEFEF"/></patternFill></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="4"><xf/><xf fontId="1" fillId="2" applyFont="1" applyFill="1"/><xf numFmtId="49" applyNumberFormat="1"/><xf numFmtId="14" applyNumberFormat="1"/></cellXfs></styleSheet>');
+    $zip->addFromString('xl/worksheets/sheet1.xml', $sheet($sheetRows($main), array(array(32, 2), array(33, 2), array(27, 3), array(28, 3), array(26, 0)), $validations));
+    $zip->addFromString('xl/worksheets/sheet2.xml', $sheet($sheetRows($guide), array(array(14, 2), array(95, 2))));
+    $zip->close();
+    header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    header('Content-Disposition: attachment; filename="Campaign_Upload_Template.xlsx"');
+    header('Content-Length: ' . filesize($tmp));
+    readfile($tmp);
+    @unlink($tmp);
+    exit;
+}
+
+$importResult = null; // array('added' => n, 'errors' => array(...)) after an upload
+if ($action === 'import') {
+    $file = isset($_FILES['import_file']) ? $_FILES['import_file'] : null;
+    $ext  = $file ? strtolower(pathinfo($file['name'], PATHINFO_EXTENSION)) : '';
+    $rows = null;
+    if (!$file || $file['error'] !== UPLOAD_ERR_OK) {
+        $formError = 'Please choose a file to upload.';
+    } elseif ($ext === 'xlsx') {
+        $rows = tplCampReadXlsx($file['tmp_name']);
+        if ($rows === null) { $formError = 'Could not read the Excel file. Please use the template and save it as .xlsx.'; }
+    } elseif ($ext === 'csv') {
+        $rows = array();
+        $h = fopen($file['tmp_name'], 'r');
+        if (fread($h, 3) !== "\xEF\xBB\xBF") { rewind($h); }
+        while (($r = fgetcsv($h)) !== false) { $rows[] = array_map('trim', $r); }
+        fclose($h);
+    } else {
+        $formError = 'Only .xlsx or .csv files can be uploaded.';
+    }
+
+    if ($rows !== null && $formError === '') {
+        // Skip the header row if the first cell looks like a heading
+        if (!empty($rows) && stripos((string)$rows[0][0], 'outlet') !== false) { array_shift($rows); $firstRowNo = 2; } else { $firstRowNo = 1; }
+        if (count($rows) > 5000) {
+            $formError = 'The file has ' . count($rows) . ' rows. Please upload at most 5,000 rows at a time.';
+        } else {
+            // Active outlets, looked up once (not once per row)
+            $outletIds = array();
+            $oRes = $conn->query("SELECT id, code FROM outlet WHERE recycle = 0");
+            while ($oRes && $o = $oRes->fetch_assoc()) { $outletIds[strtoupper($o['code'])] = (int)$o['id']; }
+
+            $added = 0; $errors = array();
+            $yearMin = (int)date('Y') - 1; $yearMax = (int)date('Y') + 5; // same window as the template's date check
+            foreach ($rows as $i => $r) {
+                $rowNo = $i + $firstRowNo;
+                $r = array_pad($r, 5, '');
+                if (implode('', $r) === '') { continue; } // blank line
+                $outletCode = strtoupper(trim($r[0]));
+                $itemCode   = trim($r[1]);
+                $startDate  = tplCampParseDate($r[2]);
+                $endRaw     = trim($r[3]);
+                $endDate    = ($endRaw === '' || strcasecmp($endRaw, 'no expiry') === 0) ? '9999-12-31' : tplCampParseDate($endRaw);
+                $remark     = tplCampParseRemark($r[4], $remarkLabels);
+                $outletId   = $outletCode === 'ALL' ? 0 : (isset($outletIds[$outletCode]) ? $outletIds[$outletCode] : -1);
+
+                $err = '';
+                if ($outletCode === '' || $itemCode === '' || trim($r[2]) === '') { $err = 'Outlet Code, Item Code and Start Date are required.'; }
+                elseif ($startDate === '')                            { $err = "Start Date '" . $r[2] . "' is not a valid date."; }
+                elseif ($endDate === '')                              { $err = "End Date '" . $endRaw . "' is not a valid date."; }
+                elseif ((int)substr($startDate, 0, 4) < $yearMin || (int)substr($startDate, 0, 4) > $yearMax
+                    || ($endDate !== '9999-12-31' && ((int)substr($endDate, 0, 4) < $yearMin || (int)substr($endDate, 0, 4) > $yearMax))) {
+                    $err = "Date year must be $yearMin to $yearMax (Start $startDate, End " . ($endDate === '9999-12-31' ? 'no expiry' : $endDate) . ').';
+                }
+                elseif ($endDate < $startDate)                        { $err = 'End Date is before Start Date.'; }
+                elseif (!$remark)                                     { $err = "Remark '" . $r[4] . "' is not valid. Choose from the Remark dropdown in the template."; }
+                elseif ($outletId === -1)                             { $err = "Unknown or inactive Outlet Code '$outletCode'."; }
+                elseif (strtoupper($itemCode) === 'ALL')              { $err = 'Item Code cannot be ALL. Put one item code per row.'; }
+                elseif (tplCampOverlap($conn, $outletCode, $itemCode, $startDate, $endDate)) {
+                    $err = "A campaign for $outletCode + $itemCode already covers these dates.";
+                }
+                if ($err !== '') { $errors[] = array($rowNo, $outletCode, $itemCode, $err); continue; }
+
+                $ok = $conn->query("INSERT INTO minmax_campaign (outlet_code, outlet_id, item_code, start_date, end_date, remark, created_by, created_at) VALUES ('"
+                    . $conn->real_escape_string($outletCode) . "', $outletId, '" . $conn->real_escape_string($itemCode) . "', '"
+                    . $conn->real_escape_string($startDate) . "', '" . $conn->real_escape_string($endDate) . "', $remark, '"
+                    . $conn->real_escape_string($currentUser) . "', '$now')");
+                if (!$ok) { $errors[] = array($rowNo, $outletCode, $itemCode, 'Save failed: ' . $conn->error); continue; }
+                tplCampLog($conn, $conn->insert_id, 'add', array('outlet_code' => $outletCode, 'item_code' => $itemCode,
+                    'start_date' => $startDate, 'end_date' => $endDate, 'remark' => $remark, 'source' => 'transferpicklist_upload'), $currentUser, $now);
+                $added++;
+            }
+            $importResult = array('added' => $added, 'errors' => $errors);
+            if ($added === 0 && empty($errors)) { $formError = 'The file has no rows to add.'; $importResult = null; }
+        }
     }
 }
 
@@ -288,14 +496,7 @@ function tplCampStatus($r, $today) {
     if ($today > $r['end_date'])   { return array('Expired', 'tpl-cp-exp'); }
     return array('Active', 'tpl-cp-act');
 }
-$showAdd = isset($_GET['add']) || $formError !== '';
-
-// Every active outlet code — only needed for the Add form's suggestion list
-$allOutlets = array();
-if ($showAdd) {
-    $res = $conn->query("SELECT code FROM outlet WHERE recycle = 0 ORDER BY code");
-    while ($res && $r = $res->fetch_assoc()) { $allOutlets[] = $r['code']; }
-}
+$showAdd = isset($_GET['add']) || $formError !== '' || $importResult !== null;
 tplT('Outlet dropdowns');
 ?>
 <!DOCTYPE html>
@@ -384,37 +585,42 @@ tplT('Outlet dropdowns');
         <input type="submit" value="Search" class="alpro-btn alpro-btn-blue btn">
         <a href="transferpicklist_campaign.php" class="alpro-btn alpro-btn-grey btn">Clear</a>
         <a href="<?php echo htmlspecialchars($selfUrl . ($keepQs !== '' ? '&' : '?') . 'export=1'); ?>" class="alpro-btn alpro-btn-grey btn">&#8659; Export Excel</a>
-        <a href="<?php echo htmlspecialchars($selfUrl . ($keepQs !== '' ? '&' : '?') . 'add=1'); ?>" class="alpro-btn alpro-btn-green btn">+ Add Campaign</a>
+        <a href="<?php echo htmlspecialchars($selfUrl . ($keepQs !== '' ? '&' : '?') . 'add=1'); ?>" class="alpro-btn alpro-btn-green btn">&#8679; Upload Campaign</a>
     </form>
 
     <?php if ($showAdd): ?>
     <div style="border:1px solid #c8e6c9;background:#f6fbf6;border-radius:6px;padding:10px;margin-bottom:10px;">
-        <?php if ($formError): ?><div class="alpro-alert alpro-error" style="margin-bottom:8px;"><?php echo $formError; ?></div><?php endif; ?>
-        <form method="post" action="<?php echo htmlspecialchars($selfUrl); ?>" class="tpl-cp-form">
+        <?php if ($formError): ?><div class="alpro-alert alpro-danger" style="margin-bottom:8px;"><?php echo htmlspecialchars($formError); ?></div><?php endif; ?>
+        <?php if ($importResult !== null): ?>
+        <div class="alpro-alert <?php echo empty($importResult['errors']) ? 'alpro-success' : ($importResult['added'] ? 'alpro-warn' : 'alpro-danger'); ?>" style="margin-bottom:8px;">
+            <b><?php echo (int)$importResult['added']; ?></b> campaign(s) added.
+            <?php if ($importResult['errors']): ?><b><?php echo count($importResult['errors']); ?></b> row(s) NOT added — fix them in the file and upload again (rows already added will be skipped as duplicates).<?php endif; ?>
+        </div>
+        <?php if ($importResult['errors']): ?>
+        <div style="max-height:220px;overflow:auto;margin-bottom:8px;">
+        <table class="myTable alpro-table" width="100%" cellpadding="4" cellspacing="1" bgcolor="#EFEFEF">
+            <tr><th width="60">Row</th><th width="110">Outlet</th><th width="120">Item Code</th><th>Reason</th></tr>
+            <?php foreach (array_slice($importResult['errors'], 0, 500) as $_e): ?>
+            <tr><td><?php echo (int)$_e[0]; ?></td><td><?php echo htmlspecialchars($_e[1]); ?></td><td class="alpro-mono"><?php echo htmlspecialchars($_e[2]); ?></td><td style="color:#c62828;"><?php echo htmlspecialchars($_e[3]); ?></td></tr>
+            <?php endforeach; ?>
+            <?php if (count($importResult['errors']) > 500): ?><tr><td colspan="4" class="alpro-muted">+<?php echo count($importResult['errors']) - 500; ?> more…</td></tr><?php endif; ?>
+        </table>
+        </div>
+        <?php endif; ?>
+        <?php endif; ?>
+        <form method="post" action="<?php echo htmlspecialchars($selfUrl); ?>" enctype="multipart/form-data" class="tpl-cp-form">
             <input type="hidden" name="token" value="<?php echo htmlspecialchars($_token); ?>">
-            <input type="hidden" name="action" value="add">
-            <div class="f"><label>Outlet Code (or ALL)</label>
-                <input type="text" name="outlet_code" list="tplCpOutlets" required value="<?php echo htmlspecialchars(isset($_POST['outlet_code']) ? $_POST['outlet_code'] : ''); ?>" placeholder="e.g. QKC3M1 or ALL"></div>
-            <div class="f"><label>Item Code (or ALL)</label>
-                <input type="text" name="item_code" required value="<?php echo htmlspecialchars(isset($_POST['item_code']) ? $_POST['item_code'] : ''); ?>" placeholder="e.g. 100005719 or ALL"></div>
-            <div class="f"><label>Start Date</label>
-                <input type="date" name="start_date" required value="<?php echo htmlspecialchars(isset($_POST['start_date']) ? $_POST['start_date'] : $today); ?>"></div>
-            <div class="f"><label>End Date</label>
-                <input type="date" name="end_date" id="tplCpEnd" value="<?php echo htmlspecialchars(isset($_POST['end_date']) ? $_POST['end_date'] : ''); ?>" <?php echo !empty($_POST['no_expiry']) ? 'disabled' : ''; ?>></div>
-            <div class="f" style="flex:0 0 auto;"><label>&nbsp;</label>
-                <label style="font-size:12px;color:#333;margin:0;line-height:28px;"><input type="checkbox" name="no_expiry" value="1" <?php echo !empty($_POST['no_expiry']) ? 'checked' : ''; ?>
-                    onchange="document.getElementById('tplCpEnd').disabled=this.checked;"> No expiry</label></div>
-            <div class="f"><label>Remark</label>
-                <select name="remark" required>
-                    <option value="">-- Select --</option>
-                    <?php foreach ($remarkLabels as $_k => $_l): ?>
-                    <option value="<?php echo $_k; ?>" <?php echo (isset($_POST['remark']) && (int)$_POST['remark'] === $_k) ? 'selected' : ''; ?>><?php echo $_k . ' - ' . $_l; ?></option>
-                    <?php endforeach; ?>
-                </select></div>
-            <input type="submit" value="Save" class="alpro-btn alpro-btn-green btn">
-            <a href="<?php echo htmlspecialchars($selfUrl); ?>" class="alpro-btn alpro-btn-grey btn">Cancel</a>
+            <input type="hidden" name="action" value="import">
+            <div class="f" style="flex:2 1 300px;"><label>Upload Excel (.xlsx) or CSV — columns: Outlet Code, Item Code, Start Date, End Date, Remark</label>
+                <input type="file" name="import_file" accept=".xlsx,.csv" required style="font-size:12px;"></div>
+            <a href="transferpicklist_campaign.php?template=1" class="alpro-btn alpro-btn-grey btn">&#8659; Download Template</a>
+            <input type="submit" value="Upload" class="alpro-btn alpro-btn-green btn">
+            <a href="<?php echo htmlspecialchars($selfUrl); ?>" class="alpro-btn alpro-btn-grey btn">Close</a>
         </form>
-        <datalist id="tplCpOutlets"><option value="ALL"><?php foreach ($allOutlets as $_o): ?><option value="<?php echo htmlspecialchars($_o); ?>"><?php endforeach; ?></datalist>
+        <div style="font-size:11px;color:#666;margin-top:6px;">
+            Please use the template: dates and Remark are checked by Excel as you type.
+            Outlet Code can be <b>ALL</b> (every outlet); Item Code cannot. Year must be <?php echo (int)date('Y') - 1; ?>–<?php echo (int)date('Y') + 5; ?>. Leave End Date empty for no expiry.
+        </div>
     </div>
     <?php endif; ?>
 
